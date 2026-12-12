@@ -3,8 +3,8 @@
 # ==========================================
 FROM node:22-bookworm-slim AS web-builder
 WORKDIR /app/web
-COPY web/package*.json ./
-RUN npm install
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
 COPY web/ ./
 RUN npm run build
 
@@ -14,10 +14,13 @@ RUN npm run build
 FROM node:22-bookworm-slim AS server-builder
 WORKDIR /app
 RUN apt-get update && apt-get install -y python3 make g++ && rm -rf /var/lib/apt/lists/*
-COPY package*.json tsconfig.json ./
-RUN npm install
+COPY package.json package-lock.json .npmrc tsconfig.json ./
+RUN npm ci
 COPY src/ ./src
 RUN npm run build:server
+# Dependências de runtime já resolvidas e com addons nativos compilados neste
+# estágio (better-sqlite3 >=13 não distribui prebuilds e exige toolchain).
+RUN npm prune --omit=dev
 
 # ==========================================
 # Estágio 3: Runtime de Produção
@@ -32,8 +35,8 @@ ENV NODE_ENV=production
 ENV PORT=8765
 ENV DATA_DIR=/app/data
 
-COPY package*.json ./
-RUN npm install --omit=dev
+COPY package.json package-lock.json .npmrc ./
+COPY --from=server-builder /app/node_modules ./node_modules
 
 # Copiar arquivos compilados do backend e do frontend
 COPY --from=server-builder /app/dist ./dist

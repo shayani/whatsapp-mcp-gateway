@@ -33,7 +33,8 @@ export const apiRoutes: FastifyPluginAsync = async (fastify) => {
 
     // Ignora rotas de auth, sse e anexos públicos (para <img>, <audio>, etc.)
     if (
-      req.url.startsWith('/api/auth') ||
+      req.url.startsWith('/api/auth/status') ||
+      req.url.startsWith('/api/auth/reconnect') ||
       req.url.startsWith('/sse') ||
       req.url.startsWith('/messages') ||
       req.url.startsWith('/api/ui/attachments')

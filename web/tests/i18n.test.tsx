@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { App } from '../src/App';
+import { fetchAuthStatus } from '../src/api';
 import { I18nProvider, translate, normalizeLanguage } from '../src/i18n';
 import { ptBR } from '../src/translations';
 import { SettingsModal } from '../src/components/SettingsModal';
@@ -17,6 +18,25 @@ function render(node: React.ReactNode, saved: string | null = null) {
   return renderToStaticMarkup(<I18nProvider>{node}</I18nProvider>);
 }
 const noop = () => {};
+
+test('authenticated auth status client sends password on each poll and handles denial', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: RequestInit[] = [];
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    requests.push(init || {});
+    return new Response(JSON.stringify({ status: 'connecting', qrCodeDataUrl: 'data:image/png;base64,qr', pairingCode: 'PAIR-9', userJid: null, userName: null }), { status: 200 });
+  }) as typeof fetch;
+  try {
+  const status = await fetchAuthStatus('secret');
+  const nextPoll = await fetchAuthStatus('secret');
+    assert.equal(status.qrCodeDataUrl, 'data:image/png;base64,qr');
+    assert.equal(nextPoll.pairingCode, 'PAIR-9');
+    assert.equal(requests.length, 2);
+    assert.equal((requests[1].headers as Record<string, string>)['x-dashboard-password'], 'secret');
+    globalThis.fetch = (async () => new Response('{"error":"no"}', { status: 401 })) as typeof fetch;
+    await assert.rejects(fetchAuthStatus('wrong'), /Acesso não autorizado/);
+  } finally { globalThis.fetch = originalFetch; }
+});
 
 test('defaults to English and offers exactly two languages', () => {
   const html = render(<App />);
@@ -46,7 +66,7 @@ test('settings, storage, and QR views render in both languages', () => {
   const views = [
     [<SettingsModal isOpen hasGroqKey={false} groqKeyMasked={null} onClose={noop} onSaved={noop} />, 'Save Key', 'Salvar Chave'],
     [<StorageModal isOpen onClose={noop} />, 'Storage Management', 'Gerenciamento de Armazenamento'],
-    [<QrModal isOpen onClose={noop} authStatus={{status: 'connecting', qrCodeDataUrl: null, userJid: null, userName: null}} />, 'Generate New QR Code', 'Gerar Novo QR Code'],
+    [<QrModal isOpen onClose={noop} authStatus={{status: 'connecting', qrCodeDataUrl: null, pairingCode: null, userJid: null, userName: null}} dashboardPassword="" authError="" onPasswordChange={noop} />, 'Generate New QR Code', 'Gerar Novo QR Code'],
   ] as const;
   for (const [view, en, pt] of views) {
     assert.ok(render(view).includes(en));

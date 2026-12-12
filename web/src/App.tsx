@@ -21,6 +21,7 @@ import {
   searchMessages,
   fetchAuthStatus,
   fetchSettings,
+  setDashboardPassword as registerDashboardPassword,
   type Contact,
   type Message,
   type SearchResult,
@@ -52,9 +53,12 @@ export const App: React.FC = () => {
   const [authStatus, setAuthStatus] = useState<AuthStatus>({
     status: 'connecting',
     qrCodeDataUrl: null,
+    pairingCode: null,
     userJid: null,
     userName: null
   });
+  const [dashboardPassword, setDashboardPassword] = useState('');
+  const [authError, setAuthError] = useState('');
   const [settings, setSettings] = useState<Settings>({
     hasGroqKey: false,
     hasOpenAiKey: false,
@@ -78,16 +82,27 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  /** Atualiza a senha do dashboard e propaga para todas as chamadas de API. */
+  const updateDashboardPassword = useCallback((password: string) => {
+    setDashboardPassword(password);
+    registerDashboardPassword(password || undefined);
+  }, []);
+
   // Carrega status de autenticação e settings
   const loadMeta = useCallback(async () => {
-    try {
-      const [auth, sett] = await Promise.all([fetchAuthStatus(), fetchSettings()]);
-      setAuthStatus(auth);
-      setSettings(sett);
-    } catch (err) {
-      console.error('Erro ao carregar meta:', err);
+    const [authResult, settingsResult] = await Promise.allSettled([
+      fetchAuthStatus(dashboardPassword || undefined),
+      fetchSettings(dashboardPassword || undefined)
+    ]);
+    if (settingsResult.status === 'fulfilled') setSettings(settingsResult.value);
+    if (authResult.status === 'fulfilled') {
+      setAuthStatus(authResult.value);
+      setAuthError('');
+      return;
     }
-  }, []);
+    setAuthError(authResult.reason instanceof Error ? authResult.reason.message : 'Acesso não autorizado.');
+    throw authResult.reason;
+  }, [dashboardPassword]);
 
   // Carrega mensagens do chat selecionado
   const loadChatMessages = useCallback(async (chatJid: string, isSilent = false) => {
@@ -414,6 +429,9 @@ export const App: React.FC = () => {
       <QrModal
         isOpen={isQrOpen}
         authStatus={authStatus}
+        dashboardPassword={dashboardPassword}
+        authError={authError}
+        onPasswordChange={updateDashboardPassword}
         onClose={() => setIsQrOpen(false)}
         onRefreshStatus={loadMeta}
       />

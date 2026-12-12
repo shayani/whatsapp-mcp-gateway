@@ -1,39 +1,120 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { whatsappService } from '../../whatsapp/connection.js';
+import { config } from '../../config.js';
+
+const pairingRequests = new Map<string, number>();
+const pairingInFlight = new Set<string>();
+
+function getDashboardPassword(req: { headers: Record<string, string | string[] | undefined> }): string {
+  const passwordHeader = req.headers['x-dashboard-password'];
+  if (typeof passwordHeader === 'string') return passwordHeader;
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Basic ')) {
+    const decoded = Buffer.from(authHeader.slice(6), 'base64').toString('utf8');
+    return decoded.slice(decoded.indexOf(':') + 1);
+  }
+  return '';
+}
 
 export const authRoutes: FastifyPluginAsync = async (fastify) => {
-  fastify.get('/api/auth/status', async () => {
+  fastify.get('/api/auth/status', async (req, reply) => {
+    const providedPassword = getDashboardPassword(req);
+    if (config.dashboardPassword && providedPassword !== config.dashboardPassword) return reply.code(401).send({ error: 'Acesso não autorizado.' });
+    const state = whatsappService.state;
+    const pairingCode = state.pairingCode && state.status === 'connecting' ? state.pairingCode : null;
+    // Só anuncia disponibilidade quando o código ainda pode surtir efeito; a UI
+    // usa esse flag para decidir se mostra o formulário em vez de adivinhar pelo status.
+    const pairingAvailable = whatsappService.canRequestPairingCode() || Boolean(pairingCode);
     return {
-      status: whatsappService.state.status,
-      qrCodeDataUrl: whatsappService.state.qrCodeDataUrl,
-      userJid: whatsappService.state.userJid,
-      userName: whatsappService.state.userName
+      status: state.status,
+      qrCodeDataUrl: state.qrCodeDataUrl,
+      pairingCode,
+      pairingAvailable,
+      userJid: state.userJid,
+      userName: state.userName
     };
   });
 
-  fastify.post('/api/auth/reconnect', async (req) => {
-    const bodySchema = z.object({
-      forceClean: z.boolean().optional().default(true)
-    }).optional();
+  fastify.get('/api/auth/required', async () => ({ required: Boolean(config.dashboardPassword) }));
 
-    const parsed = bodySchema ? bodySchema.parse(req.body) : { forceClean: true };
-    const forceClean = parsed?.forceClean ?? true;
-
-    console.log(`[WhatsApp] Requisição manual de reconexão recebida (forceClean: ${forceClean})`);
-
-    whatsappService.restart(forceClean).catch((err) => {
-      console.error('[WhatsApp] Erro ao reiniciar serviço via /api/auth/reconnect:', err);
-    });
-
-    return { success: true, message: 'Reconexão iniciada. Um novo QR Code está sendo gerado.' };
+  fastify.addHook('preHandler', async (req, reply) => {
+    if (config.dashboardPassword) return;
+    if (!['POST'].includes(req.method) || !['/api/auth/pairing-code', '/api/auth/reconnect'].includes(req.url.split('?')[0]!)) return;
+    const origin = req.headers.origin;
+    if (!origin) return;
+    const host = req.headers.host;
+    let originHost = '';
+    try { originHost = new URL(origin).host; } catch { return reply.code(403).send({ error: 'Origem não autorizada.' }); }
+    if (originHost !== host) return reply.code(403).send({ error: 'Origem não autorizada.' });
   });
 
-  fastify.get('/auth', async (_req, reply) => {
-    reply.type('text/html; charset=utf-8');
+  fastify.post('/api/auth/pairing-code', async (req, reply) => {
+    if (config.dashboardPassword && getDashboardPassword(req) !== config.dashboardPassword) return reply.code(401).send({ error: 'Acesso não autorizado.' });
+    const bodySchema = z.object({ phoneNumber: z.string().min(8).max(20) });
+    const parsed = bodySchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'Número de telefone inválido.' });
+    const clientKey = req.ip;
+    const now = Date.now();
+    const previous = pairingRequests.get(clientKey);
+    if (previous && now - previous >= 60_000) pairingRequests.delete(clientKey);
+    for (const [ip, timestamp] of pairingRequests) if (now - timestamp > 60_000) pairingRequests.delete(ip);
+    const lastRequest = pairingRequests.get(clientKey) ?? 0;
+    if (now - lastRequest < 60_000) return reply.code(429).send({ error: 'Aguarde antes de tentar novamente.' });
+    if (pairingInFlight.has(clientKey)) return reply.code(429).send({ error: 'Aguarde antes de tentar novamente.' });
+    pairingInFlight.add(clientKey);
+    try {
+      await whatsappService.requestPairingCode(parsed.data.phoneNumber);
+      pairingRequests.set(clientKey, now);
+      return { success: true };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const status = message.includes('inválido') ? 400 : message.includes('disponível') ? 409 : message.includes('solicitação') ? 429 : 502;
+      return reply.code(status).send({ error: status === 400 || status === 409 || status === 429 ? message : 'Não foi possível solicitar o código de pareamento.' });
+    } finally {
+      pairingInFlight.delete(clientKey);
+    }
+  });
 
-    const state = whatsappService.state;
+  fastify.post('/api/auth/reconnect', async (req, reply) => {
+    if (config.dashboardPassword && getDashboardPassword(req) !== config.dashboardPassword) return reply.code(401).send({ error: 'Acesso não autorizado.' });
+    if (!config.dashboardPassword) {
+      const origin = req.headers.origin;
+      if (origin) {
+        let sameOrigin = false;
+        try { sameOrigin = new URL(origin).host === req.headers.host; } catch {}
+        if (!sameOrigin) return reply.code(403).send({ error: 'Origem não autorizada.' });
+      }
+    }
+    const bodySchema = z.object({ forceClean: z.boolean().optional().default(false), refresh: z.boolean().optional().default(false) }).optional();
 
+    const parsed = bodySchema.parse(req.body);
+    const forceClean = parsed?.forceClean ?? false;
+    const refresh = parsed?.refresh ?? false;
+
+    console.log(`[WhatsApp] Requisição manual de reconexão recebida (forceClean: ${forceClean}, refresh: ${refresh})`);
+
+    try {
+      // `refresh` renova o QR de uma sessão não registrada sem descartar pareamento
+      // existente; `forceClean` continua sendo a única via destrutiva explícita.
+      if (refresh && !forceClean) {
+        await whatsappService.refresh();
+      } else {
+        await whatsappService.restart(forceClean);
+      }
+      return { success: true, message: 'Reconexão iniciada.' };
+    } catch (err) {
+      console.error('[WhatsApp] Erro ao reiniciar serviço via /api/auth/reconnect:', err);
+      return reply.code(502).send({ success: false, error: 'Não foi possível iniciar a reconexão.' });
+    }
+
+  });
+
+  fastify.get('/auth', async (_req, reply) => reply.redirect('/'));
+};
+
+/* disabled legacy HTML which exposed QR and force-cleaned auth */
+/*
     if (state.status === 'connected') {
       return reply.send(`
         <!DOCTYPE html>
@@ -124,4 +205,4 @@ export const authRoutes: FastifyPluginAsync = async (fastify) => {
       </html>
     `);
   });
-};
+*/

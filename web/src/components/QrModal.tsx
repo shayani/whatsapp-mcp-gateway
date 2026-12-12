@@ -1,11 +1,14 @@
 import { useI18n } from '../i18n';
 import React, { useState, useEffect } from 'react';
 import { X, QrCode, CheckCircle2, RotateCw } from 'lucide-react';
-import { requestReconnect, type AuthStatus } from '../api';
+import { requestReconnect, requestPairingCode, type AuthStatus } from '../api';
 
 interface QrModalProps {
   isOpen: boolean;
   authStatus: AuthStatus;
+  dashboardPassword: string;
+  authError: string;
+  onPasswordChange: (password: string) => void;
   onClose: () => void;
   onRefreshStatus?: () => void;
 }
@@ -13,42 +16,75 @@ interface QrModalProps {
 export const QrModal: React.FC<QrModalProps> = ({
   isOpen,
   authStatus,
+  dashboardPassword,
+  authError,
+  onPasswordChange,
   onClose,
   onRefreshStatus
 }) => {
   const { t } = useI18n();
   const [isRequesting, setIsRequesting] = useState(false);
+  const [phoneNumber, setPhoneNumber] = useState('');
+  const [pairingError, setPairingError] = useState('');
+
+  const [hasDashboardPassword, setHasDashboardPassword] = useState(false);
+  const [requiresPassword, setRequiresPassword] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    fetch('/api/auth/required')
+      .then((response) => response.json())
+      .then((data) => {
+        const required = Boolean(data.required);
+        setHasDashboardPassword(required);
+        setRequiresPassword(required);
+      })
+      .catch(() => {});
+  }, [isOpen]);
+
+  // Só consulta o status quando a autenticação está satisfeita (ou é dispensável).
+  // Sem isso, cada poll gera 401 e o QR desaparece com senha configurada.
+  const canPoll = isOpen && (!requiresPassword || Boolean(dashboardPassword));
+
+  useEffect(() => {
+    if (!canPoll) return;
+    void onRefreshStatus?.();
+  }, [canPoll, dashboardPassword, onRefreshStatus]);
 
   // Polling frequente (2s) enquanto o modal estiver aberto para manter o status e QR Code atualizados
   useEffect(() => {
-    if (!isOpen) return;
-
-    if (onRefreshStatus) {
-      onRefreshStatus();
-    }
-
-    const interval = setInterval(() => {
-      if (onRefreshStatus) {
-        onRefreshStatus();
-      }
-    }, 2000);
-
+    if (!canPoll) return;
+    const interval = setInterval(() => { if (onRefreshStatus) void onRefreshStatus(); }, 2000);
     return () => clearInterval(interval);
-  }, [isOpen, onRefreshStatus]);
+  }, [canPoll, dashboardPassword, onRefreshStatus]);
 
   if (!isOpen) return null;
 
+  /** Renova o QR de uma sessão não registrada; nunca apaga pareamento existente. */
   const handleManualReconnect = async () => {
     setIsRequesting(true);
+    setPairingError('');
     try {
-      await requestReconnect(true);
-      if (onRefreshStatus) {
-        await onRefreshStatus();
-      }
+      await requestReconnect(false, dashboardPassword || undefined, true);
+      await onRefreshStatus?.();
     } catch (err) {
-      console.error('Erro ao solicitar novo QR Code:', err);
+      setPairingError(err instanceof Error ? err.message : 'Unable to reconnect.');
     } finally {
-      setTimeout(() => setIsRequesting(false), 1500);
+      setIsRequesting(false);
+    }
+  };
+
+  const handlePairingCode = async () => {
+    setIsRequesting(true);
+    setPairingError('');
+    try {
+      await requestPairingCode(phoneNumber, dashboardPassword || undefined);
+      setPhoneNumber('');
+      await onRefreshStatus?.();
+    } catch (err) {
+      setPairingError(err instanceof Error ? err.message : 'Unable to request pairing code.');
+    } finally {
+      setIsRequesting(false);
     }
   };
 
@@ -65,7 +101,19 @@ export const QrModal: React.FC<QrModalProps> = ({
           </button>
         </div>
 
-        {authStatus.status === 'connected' ? (
+      {authError && <p role="alert" className="mb-3 text-xs text-red-400">{authError}</p>}
+      {hasDashboardPassword && (
+        <input
+          aria-label="Dashboard password"
+          type="password"
+          autoComplete="current-password"
+          value={dashboardPassword}
+          onChange={(event) => onPasswordChange(event.target.value)}
+          placeholder={t("Dashboard password")}
+          className="mb-3 w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-xs text-white"
+        />
+      )}
+      {authStatus.status === 'connected' ? (
           <div className="py-6">
             <div className="w-14 h-14 bg-emerald-500/20 text-emerald-400 rounded-full flex items-center justify-center mx-auto mb-3">
               <CheckCircle2 className="w-8 h-8" />
@@ -80,6 +128,32 @@ export const QrModal: React.FC<QrModalProps> = ({
             <p className="text-xs text-gray-400 mb-4">
               {t("Open WhatsApp on your phone > Linked devices > Link a device.")}
             </p>
+            {authStatus.pairingCode ? (
+              <div className="mb-3 rounded-xl border border-emerald-700 bg-gray-800 p-4" aria-live="polite">
+                <p className="text-xs text-gray-300 mb-2">{t("Enter this code in WhatsApp on your phone:")}</p>
+                <p className="font-mono text-2xl tracking-widest text-emerald-300 select-all">{authStatus.pairingCode}</p>
+              </div>
+            ) : authStatus.pairingAvailable ? (
+              <form className="mb-3 flex flex-col gap-2" onSubmit={(event) => { event.preventDefault(); void handlePairingCode(); }}>
+                <input
+                  aria-label={t("Phone number with country code")}
+                  inputMode="tel"
+                  autoComplete="tel"
+                  value={phoneNumber}
+                  onChange={(event) => setPhoneNumber(event.target.value)}
+                  placeholder={t("Phone number with country code")}
+                  className="min-w-0 rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-xs text-white"
+                />
+                <button
+                  type="submit"
+                  disabled={isRequesting || !phoneNumber.trim()}
+                  className="rounded-lg bg-emerald-700 px-3 py-2 text-xs text-white disabled:opacity-40"
+                >
+                  {isRequesting ? t("Generating...") : t("Get code")}
+                </button>
+              </form>
+            ) : null}
+            {pairingError && <p role="alert" className="text-xs text-red-400 mb-3">{pairingError}</p>}
             <div className="bg-white p-3 rounded-xl inline-block mx-auto mb-3 shadow-inner">
               {authStatus.qrCodeDataUrl ? (
                 <img src={authStatus.qrCodeDataUrl} alt={t("WhatsApp QR Code")} className="w-56 h-56 mx-auto" />

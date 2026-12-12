@@ -9,6 +9,7 @@ import {
   extractMessageContent,
   jidNormalizedUser,
   Browsers,
+  BufferJSON,
   type WAMessage,
   type WASocket,
   type ConnectionState
@@ -24,6 +25,7 @@ import { getDatabase } from '../db/index.js';
 import { messageFilter } from './filter.js';
 import { handleMediaDownload } from './media.js';
 import { useAtomicMultiFileAuthState } from './authState.js';
+import { normalizePairingPhone } from './phone.js';
 import { RecentSentMessageCache, resolveBaileysMessage } from './messageStore.js';
 
 export const RECONNECT_BASE_DELAY_MS = 3000;
@@ -62,6 +64,7 @@ export interface WhatsAppServiceState {
   qrCodeDataUrl: string | null;
   userJid: string | null;
   userName: string | null;
+  pairingCode: string | null;
 }
 
 class WhatsAppService {
@@ -71,7 +74,8 @@ class WhatsAppService {
     qrCodeRaw: null,
     qrCodeDataUrl: null,
     userJid: null,
-    userName: null
+    userName: null,
+    pairingCode: null
   };
 
   public isStarting = false;
@@ -80,6 +84,72 @@ class WhatsAppService {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private stabilityTimer: NodeJS.Timeout | null = null;
   private recentSentMessages = new RecentSentMessageCache();
+  private pairingCodeRequested = false;
+  private pairingCodeExpiresAt: number | null = null;
+  private operation: Promise<void> | null = null;
+  private restartQueued: Promise<void> | null = null;
+  private generation = 0;
+  private isUnregistered = false;
+  private refreshOnRestart = false;
+  private forceCleanPending = false;
+
+  /**
+   * Indica se o pareamento por código pode ser oferecido agora.
+   *
+   * Só é verdadeiro em sessão sem credenciais registradas e com socket ativo em
+   * estado `connecting`. Isso evita oferecer código a um aparelho já pareado ou
+   * durante uma reconexão (ex.: 515), quando o código não tem efeito.
+   *
+   * @returns `true` quando o pareamento por código é aplicável.
+   */
+  public canRequestPairingCode(): boolean {
+    return Boolean(this.sock) && this.state.status === 'connecting' && this.isUnregistered && !this.pairingCodeRequested;
+  }
+
+  public async requestPairingCode(phoneNumber: string): Promise<void> {
+    const normalized = normalizePairingPhone(phoneNumber);
+    if (this.pairingCodeRequested) throw new Error('Já existe uma solicitação de código em andamento.');
+    const generation = this.generation;
+    const socket = this.sock;
+    if (!socket || this.state.status !== 'connecting' || !this.isUnregistered) {
+      throw new Error('Pareamento por código disponível apenas durante uma nova sessão não registrada.');
+    }
+    this.pairingCodeRequested = true;
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+      const request = socket.requestPairingCode(normalized);
+      const code = await new Promise<string>((resolve, reject) => {
+        timeout = setTimeout(() => reject(new Error('Pairing request timed out')), 15_000);
+        // Anexa handler à promise original mesmo após o timeout, para não deixar
+        // rejeição não tratada se o socket falhar depois do vencimento do timer.
+        request.then(resolve, reject);
+      });
+      if (generation !== this.generation || socket !== this.sock) throw new Error('Socket changed during pairing request');
+      this.state.pairingCode = code;
+      this.pairingCodeExpiresAt = Date.now() + 60_000;
+      const expectedCode = this.state.pairingCode;
+      const codeGeneration = generation;
+      const timer = setTimeout(() => {
+        if (this.generation === codeGeneration && this.state.pairingCode === expectedCode && Date.now() >= (this.pairingCodeExpiresAt ?? 0)) {
+          this.state.pairingCode = null;
+          this.pairingCodeExpiresAt = null;
+          this.pairingCodeRequested = false;
+        }
+      }, 60_000);
+      timer.unref();
+    } catch {
+      this.pairingCodeRequested = false;
+      if (generation === this.generation) {
+        this.state.pairingCode = null;
+        this.pairingCodeExpiresAt = null;
+      }
+      throw new Error('Não foi possível solicitar o código de pareamento.');
+    } finally {
+      // Libera o timer do timeout em ambos os caminhos (sucesso e falha): sem isso
+      // cada pedido bem-sucedido mantinha um timer de 15s vivo.
+      if (timeout) clearTimeout(timeout);
+    }
+  }
 
   private clearReconnectTimer(): void {
     if (this.reconnectTimer) {
@@ -98,6 +168,7 @@ class WhatsAppService {
   private cleanupSocket(): void {
     this.clearStabilityTimer();
     const sock = this.sock;
+    this.generation += 1;
     this.sock = null;
     if (!sock) return;
 
@@ -111,7 +182,7 @@ class WhatsAppService {
           'contacts.update',
           'messaging-history.set',
           'chats.upsert',
-          'chats.phoneNumberShare',
+          'lid-mapping.update',
           'messages.upsert',
           'messages.update'
         ]) {
@@ -138,6 +209,7 @@ class WhatsAppService {
   }
 
   public stop(): void {
+    this.generation += 1;
     this.clearReconnectTimer();
     this.cleanupSocket();
     this.isStarting = false;
@@ -158,7 +230,41 @@ class WhatsAppService {
     }
   }
 
+  public refresh(): Promise<void> {
+    this.refreshOnRestart = true;
+    return this.restart(false);
+  }
+
+  /**
+   * Reinicia o socket, preservando credenciais registradas.
+   *
+   * Chamadas concorrentes são serializadas: a segunda espera a primeira terminar
+   * e dispara um único reinício adicional, nunca dois sockets simultâneos.
+   *
+   * @param forceCleanAuth Quando `true`, apaga credenciais incondicionalmente.
+   */
   public async restart(forceCleanAuth = false): Promise<void> {
+    if (this.operation) {
+      if (forceCleanAuth) this.forceCleanPending = true;
+      if (!this.restartQueued) {
+        const current = this.operation;
+        this.restartQueued = current
+          .catch(() => {})
+          .then(() => this.restart(this.forceCleanPending))
+          .finally(() => { this.restartQueued = null; });
+      }
+      return this.restartQueued;
+    }
+    this.forceCleanPending = false;
+    const operation = this.restartInternal(forceCleanAuth);
+    this.operation = operation;
+    try { await operation; } finally { if (this.operation === operation) this.operation = null; }
+  }
+
+  private async restartInternal(forceCleanAuth: boolean): Promise<void> {
+    const refreshAuth = !forceCleanAuth && this.refreshOnRestart;
+    this.refreshOnRestart = false;
+    this.generation += 1;
     this.clearReconnectTimer();
     this.cleanupSocket();
 
@@ -168,10 +274,19 @@ class WhatsAppService {
     this.state.status = 'disconnected';
     this.state.qrCodeRaw = null;
     this.state.qrCodeDataUrl = null;
+    this.state.pairingCode = null;
+    this.pairingCodeExpiresAt = null;
+    this.pairingCodeRequested = false;
 
     if (forceCleanAuth) {
       this.cleanAuthDir();
       this.recentSentMessages.clear();
+      this.state.userJid = null;
+      this.state.userName = null;
+    } else if (refreshAuth) {
+      // Reconexão comum preserva credenciais; "gerar novo QR" só descarta a sessão
+      // ainda não registrada, nunca uma sessão pareada.
+      await this.clearAuthIfUnregistered();
       this.state.userJid = null;
       this.state.userName = null;
     }
@@ -179,7 +294,53 @@ class WhatsAppService {
     await this.start();
   }
 
+  /**
+   * Apaga o diretório de credenciais somente quando é possível PROVAR que a sessão
+   * salva não está registrada.
+   *
+   * `useAtomicMultiFileAuthState` devolve credenciais novas quando o arquivo está
+   * corrompido, o que faria a sessão parecer "nunca pareada" e seria destrutivo.
+   * Por isso a leitura aqui é direta e qualquer incerteza preserva a sessão.
+   */
+  private async clearAuthIfUnregistered(): Promise<void> {
+    const credsPath = path.join(config.authDir, 'creds.json');
+    let raw: string;
+    try {
+      raw = await fs.promises.readFile(credsPath, 'utf8');
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') {
+        // Sem credenciais não há sessão a proteger.
+        this.cleanAuthDir();
+        return;
+      }
+      console.warn('[WhatsApp] Não foi possível ler credenciais; mantendo sessão existente:', err);
+      return;
+    }
+
+    let registered: unknown;
+    try {
+      registered = JSON.parse(raw, BufferJSON.reviver)?.registered;
+    } catch {
+      console.warn('[WhatsApp] Credenciais ilegíveis; mantendo sessão existente por segurança.');
+      return;
+    }
+
+    if (registered === true) {
+      console.log('[WhatsApp] Credenciais registradas preservadas durante a renovação de QR.');
+      return;
+    }
+
+    this.cleanAuthDir();
+  }
+
   public async start(): Promise<void> {
+    if (this.operation) return this.operation;
+    const operation = this.startInternal();
+    this.operation = operation;
+    try { await operation; } finally { if (this.operation === operation) this.operation = null; }
+  }
+
+  private async startInternal(): Promise<void> {
     if (this.isStarting || this.state.status === 'connected' || this.sock !== null) {
       return;
     }
@@ -188,6 +349,7 @@ class WhatsAppService {
 
     try {
       const { state, saveCreds } = await useAtomicMultiFileAuthState(config.authDir);
+      this.isUnregistered = !state.creds.registered;
       const { version, isLatest } = await fetchLatestBaileysVersion();
       console.log(`[WhatsApp] Usando Baileys v${version.join('.')} (última versão: ${isLatest})`);
 
@@ -197,7 +359,6 @@ class WhatsAppService {
         version,
         logger,
         browser: Browsers.ubuntu('Desktop'),
-        printQRInTerminal: false, // Nós mesmos imprimimos abaixo para controle fino
         auth: {
           creds: state.creds,
           keys: makeCacheableSignalKeyStore(state.keys, logger)
@@ -207,10 +368,13 @@ class WhatsAppService {
         syncFullHistory: true,
         shouldSyncHistoryMessage: () => true
       });
+      const socketGeneration = ++this.generation;
+      const eventSocket = this.sock;
 
       this.sock.ev.on('creds.update', saveCreds);
 
       this.sock.ev.on('connection.update', async (update: Partial<ConnectionState>) => {
+        if (socketGeneration !== this.generation || this.sock !== eventSocket) return;
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
@@ -279,6 +443,7 @@ class WhatsAppService {
           }
         } else if (connection === 'open') {
           this.state.status = 'connected';
+          this.state.pairingCode = null;
           this.state.qrCodeRaw = null;
           this.state.qrCodeDataUrl = null;
           this.state.userJid = this.sock?.user?.id || null;
@@ -304,6 +469,7 @@ class WhatsAppService {
 
       // Contatos sincronizados
       this.sock.ev.on('contacts.upsert', (contacts) => {
+        if (socketGeneration !== this.generation || this.sock !== eventSocket) return;
         for (const contact of contacts) {
           const name = contact.name || (contact as any).verifiedName || contact.notify || null;
           upsertContact({
@@ -322,10 +488,10 @@ class WhatsAppService {
               is_group: 0
             });
           }
-          if (contact.jid && contact.jid !== contact.id) {
-            linkJids(contact.id, contact.jid);
+          if (contact.phoneNumber && contact.phoneNumber !== contact.id) {
+            linkJids(contact.id, contact.phoneNumber);
             upsertContact({
-              jid: contact.jid,
+              jid: contact.phoneNumber,
               name,
               notify_name: contact.notify || null,
               is_group: 0
@@ -335,6 +501,7 @@ class WhatsAppService {
       });
 
       this.sock.ev.on('contacts.update', (updates) => {
+        if (socketGeneration !== this.generation || this.sock !== eventSocket) return;
         for (const update of updates) {
           if (update.id) {
             const name = update.name || (update as any).verifiedName || update.notify || null;
@@ -357,6 +524,7 @@ class WhatsAppService {
 
       // Histórico inicial enviado pelo WhatsApp
       this.sock.ev.on('messaging-history.set', async ({ messages: histMessages, chats, contacts }) => {
+        if (socketGeneration !== this.generation || this.sock !== eventSocket) return;
         console.log(`[WhatsApp] Recebidos ${histMessages?.length || 0} mensagens e ${chats?.length || 0} conversas no sync de histórico.`);
 
         if (contacts) {
@@ -377,10 +545,10 @@ class WhatsAppService {
                 is_group: 0
               });
             }
-            if (c.jid && c.jid !== c.id) {
-              linkJids(c.id, c.jid);
+            if (c.phoneNumber && c.phoneNumber !== c.id) {
+              linkJids(c.id, c.phoneNumber);
               upsertContact({
-                jid: c.jid,
+                jid: c.phoneNumber,
                 name,
                 notify_name: c.notify || null,
                 is_group: 0
@@ -391,17 +559,19 @@ class WhatsAppService {
 
         if (chats) {
           for (const c of chats) {
+            const chatJid: string | null | undefined = c.id;
+            if (!chatJid) continue;
             upsertContact({
-              jid: c.id,
+              jid: chatJid,
               name: c.name || null,
               unread_count: c.unreadCount || 0,
-              is_group: c.id.endsWith('@g.us') ? 1 : 0,
+              is_group: chatJid.endsWith('@g.us') ? 1 : 0,
               last_message_timestamp: typeof c.conversationTimestamp === 'number'
                 ? c.conversationTimestamp
                 : (c.conversationTimestamp as any)?.low || 0
             });
-            if (c.id.endsWith('@newsletter') && !c.name) {
-              this.syncNewsletterMetadata(c.id).catch(() => {});
+            if (chatJid.endsWith('@newsletter') && !c.name) {
+              this.syncNewsletterMetadata(chatJid).catch(() => {});
             }
           }
         }
@@ -428,21 +598,26 @@ class WhatsAppService {
       });
 
       this.sock.ev.on('chats.upsert', (newChats) => {
+        if (socketGeneration !== this.generation || this.sock !== eventSocket) return;
         for (const c of newChats) {
+          const chatJid: string | null | undefined = c.id;
+          if (!chatJid) continue;
           upsertContact({
-            jid: c.id,
+            jid: chatJid,
             name: c.name || null,
             unread_count: c.unreadCount || 0,
-            is_group: c.id.endsWith('@g.us') ? 1 : 0
+            is_group: chatJid.endsWith('@g.us') ? 1 : 0
           });
-          if (c.id.endsWith('@newsletter') && !c.name) {
-            this.syncNewsletterMetadata(c.id).catch(() => {});
+          if (chatJid.endsWith('@newsletter') && !c.name) {
+            this.syncNewsletterMetadata(chatJid).catch(() => {});
           }
         }
       });
 
       // Associação explícita enviada pelo WhatsApp entre LID e JID telefônico
-      this.sock.ev.on('chats.phoneNumberShare', ({ lid, jid }) => {
+      this.sock.ev.on('lid-mapping.update', ({ lid, pn }) => {
+        if (socketGeneration !== this.generation || this.sock !== eventSocket) return;
+        const jid = pn;
         if (lid && jid) {
           linkJids(jid, lid);
           const contact = getContact(jid);
@@ -458,6 +633,7 @@ class WhatsAppService {
 
       // Novas mensagens em tempo real
       this.sock.ev.on('messages.upsert', async ({ messages: newMessages, type }) => {
+        if (socketGeneration !== this.generation || this.sock !== eventSocket) return;
         for (const msg of newMessages) {
           await this.processIncomingMessage(msg);
         }
@@ -465,6 +641,7 @@ class WhatsAppService {
 
       // Mensagens atualizadas (ex: descriptografadas após retry, editadas, etc.)
       this.sock.ev.on('messages.update', async (updates) => {
+        if (socketGeneration !== this.generation || this.sock !== eventSocket) return;
         for (const { key, update } of updates) {
           if (update.message) {
             await this.processIncomingMessage({
@@ -509,7 +686,8 @@ class WhatsAppService {
       }
       if (metadata?.participants) {
         for (const p of metadata.participants) {
-          const participantJid = p.jid ? jidNormalizedUser(p.jid) : (p.id ? jidNormalizedUser(p.id) : null);
+          const pn = p.phoneNumber ?? (p.id && p.id.endsWith('@s.whatsapp.net') ? p.id : undefined);
+          const participantJid = pn ? jidNormalizedUser(pn) : null;
           const lid = p.lid ? jidNormalizedUser(p.lid) : null;
 
           if (participantJid) {

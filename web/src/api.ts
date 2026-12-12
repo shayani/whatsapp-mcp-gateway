@@ -50,6 +50,8 @@ export interface SearchResult {
 export interface AuthStatus {
   status: 'disconnected' | 'connecting' | 'connected';
   qrCodeDataUrl: string | null;
+  pairingCode: string | null;
+  pairingAvailable?: boolean;
   userJid: string | null;
   userName: string | null;
 }
@@ -104,13 +106,45 @@ export async function searchMessages(query: string, chatJid?: string): Promise<S
   return data.results || [];
 }
 
-export async function fetchAuthStatus(): Promise<AuthStatus> {
-  const res = await fetch('/api/auth/status');
+let dashboardPassword: string | undefined;
+
+/**
+ * Registra a senha do dashboard usada em todas as chamadas autenticadas.
+ *
+ * @param password Senha atual, ou `undefined` para desativar o envio.
+ */
+export function setDashboardPassword(password: string | undefined): void {
+  dashboardPassword = password || undefined;
+}
+
+/**
+ * Monta os headers de autenticação do dashboard.
+ *
+ * @param password Senha explícita; se omitida, usa a senha registrada globalmente.
+ * @returns Headers com `x-dashboard-password` apenas quando houver senha.
+ */
+function authHeaders(password: string | undefined = dashboardPassword, extra: Record<string, string> = {}): Record<string, string> {
+  const effective = password || dashboardPassword;
+  return effective ? { ...extra, 'x-dashboard-password': effective } : { ...extra };
+}
+
+/**
+ * Limpa a senha registrada globalmente. Uso exclusivo de testes.
+ */
+export function resetDashboardPasswordForTests(): void {
+  dashboardPassword = undefined;
+}
+
+export async function fetchAuthStatus(password = dashboardPassword): Promise<AuthStatus> {
+  const res = await fetch('/api/auth/status', { headers: authHeaders(password) });
+  if (res.status === 401) throw new Error('Acesso não autorizado. Informe a senha do dashboard.');
+  if (!res.ok) throw new Error('Falha ao consultar status de conexão.');
   return res.json();
 }
 
-export async function fetchSettings(): Promise<Settings> {
-  const res = await fetch('/api/ui/settings');
+export async function fetchSettings(password?: string): Promise<Settings> {
+  const res = await fetch('/api/ui/settings', { headers: authHeaders(password) });
+  if (!res.ok) throw new Error('Falha ao carregar configurações.');
   return res.json();
 }
 
@@ -228,19 +262,26 @@ export async function cleanStorage(options: CleanStorageOptions): Promise<CleanS
   return data.result;
 }
 
-export async function requestReconnect(forceClean = true): Promise<boolean> {
-  try {
+export async function requestPairingCode(phoneNumber: string, password?: string): Promise<boolean> {
+  const res = await fetch('/api/auth/pairing-code', {
+    method: 'POST',
+    headers: authHeaders(password, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ phoneNumber })
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Falha ao solicitar código de pareamento');
+  return Boolean(data.success);
+}
+
+export async function requestReconnect(forceClean = false, password?: string, refresh = false): Promise<boolean> {
     const res = await fetch('/api/auth/reconnect', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ forceClean })
+      headers: authHeaders(password, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ forceClean, refresh })
     });
     const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Falha ao solicitar reconexão');
     return Boolean(data.success);
-  } catch (err) {
-    console.error('Erro ao solicitar reconexão:', err);
-    return false;
-  }
 }
 
 
